@@ -23,6 +23,7 @@ name = "crate-devices"
 version = "0.2.0"
 dependencies = [
  "crate-core",
+ "crate-host",
 ]
 
 [[package]]

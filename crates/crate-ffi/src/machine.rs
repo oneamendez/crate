@@ -21,7 +21,7 @@ use crate_jit::backend::Jit;
 use crate_virt::{ConsoleConfig, InputConfig, NetworkConfig, VirtConfig, VirtMachine};
 
 use crate::config::{
-    Backend, Config, DISK_FULL_FLUSH, DISK_NO_FLUSH, DISK_READ_ONLY, StateCallback,
+    Backend, Config, DISK_DISCARD, DISK_FULL_FLUSH, DISK_NO_FLUSH, DISK_READ_ONLY, StateCallback,
 };
 use crate::display::{self, AppDisplay};
 use crate::{Status, fail, fail_with, guarded, panic_message};
@@ -182,8 +182,13 @@ fn build(config: &Config) -> Result<(VirtMachine, Vec<Arc<AppDisplay>>), Status>
         } else {
             Flush::Data
         };
-        let file = FileDisk::open_with(&disk.path, disk.flags & DISK_READ_ONLY != 0, flush)
-            .map_err(fail_with)?;
+        let file = FileDisk::open_with_discard(
+            &disk.path,
+            disk.flags & DISK_READ_ONLY != 0,
+            flush,
+            disk.flags & DISK_DISCARD != 0,
+        )
+        .map_err(fail_with)?;
         disks.push(Arc::new(file));
     }
     let mut networks = Vec::new();

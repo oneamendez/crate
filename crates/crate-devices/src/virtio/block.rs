@@ -3,7 +3,8 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 //! A virtio block device (VIRTIO 1.2, section 5.2) on a [`BlockBackend`]: one
-//! request queue, 512-byte sectors, reads, writes, flushes and the device ID.
+//! request queue, 512-byte sectors, reads, writes, flushes, optional discard
+//! and the device ID.
 //!
 //! Requests run on the vCPU that notifies the queue, reading and writing guest
 //! memory in place. A thread of its own per disk is the obvious next step once
@@ -24,11 +25,13 @@ use super::{
 const F_SEG_MAX: u64 = 1 << 2;
 const F_RO: u64 = 1 << 5;
 const F_FLUSH: u64 = 1 << 9;
+const F_DISCARD: u64 = 1 << 13;
 
 const T_IN: u32 = 0;
 const T_OUT: u32 = 1;
 const T_FLUSH: u32 = 4;
 const T_GET_ID: u32 = 8;
+const T_DISCARD: u32 = 11;
 
 const S_OK: u8 = 0;
 const S_IOERR: u8 = 1;
@@ -38,10 +41,14 @@ const SECTOR: u64 = 512;
 const QUEUE_SIZE: u16 = 256;
 const HEADER: u64 = 16;
 const ID_LEN: usize = 20;
+// One contiguous range per request. Bound work on the notifying vCPU to 64 MiB.
+const MAX_DISCARD_SECTORS: u32 = 128 * 1024;
+const DISCARD_LEN: usize = HEADER as usize + 16;
 
 pub struct Block {
     disk: Arc<dyn BlockBackend>,
     id: [u8; ID_LEN],
+    discard_enabled: bool,
     active: Option<(Queue, Arc<Interrupt>)>,
 }
 
@@ -55,12 +62,25 @@ impl Block {
         Block {
             disk,
             id: bytes,
+            discard_enabled: false,
             active: None,
         }
     }
 
     fn sectors(&self) -> u64 {
         self.disk.len() / SECTOR
+    }
+
+    fn discard_sector_alignment(&self) -> Option<u32> {
+        if self.disk.read_only() {
+            return None;
+        }
+        let bytes = self.disk.discard_alignment()?;
+        let sectors = bytes / SECTOR as u32;
+        if bytes % SECTOR as u32 != 0 || !(1..=MAX_DISCARD_SECTORS).contains(&sectors) {
+            return None;
+        }
+        Some(sectors)
     }
 
     /// Runs one request; returns how many bytes it wrote into the chain.
@@ -80,7 +100,11 @@ impl Block {
         let (status, written) = if header_ok {
             let kind = u32::from_le_bytes(header[0..4].try_into().unwrap());
             let sector = u64::from_le_bytes(header[8..16].try_into().unwrap());
-            self.run(memory, kind, sector, &readable, &writable)
+            if kind == T_DISCARD {
+                (self.discard(memory, chain, status_at, &header), 0)
+            } else {
+                self.run(memory, kind, sector, &readable, &writable)
+            }
         } else {
             (S_IOERR, 0)
         };
@@ -88,6 +112,58 @@ impl Block {
             return 0;
         }
         written + 1
+    }
+
+    fn discard(&self, memory: &GuestMemory, chain: &Chain, status_at: u64, header: &[u8]) -> u8 {
+        if !self.discard_enabled || self.disk.read_only() {
+            return S_UNSUPP;
+        }
+        // Validate the entire layout, including the status destination, before
+        // asking the backend to release any storage.
+        if chain.readable_len() != DISCARD_LEN as u64
+            || chain.writable_len() != 1
+            || !chain
+                .descriptors
+                .last()
+                .is_some_and(|d| d.writable && d.len == 1)
+            || memory.host_range(status_at, 1).is_err()
+        {
+            return S_IOERR;
+        }
+        // Snapshot the complete request, including a range split across buffers.
+        // DISCARD carries the start sector in the range, not the request header.
+        let Ok(request) = chain.read_all(memory, DISCARD_LEN) else {
+            return S_IOERR;
+        };
+        if &request[..16] != header || request[8..16] != [0; 8] {
+            return S_IOERR;
+        }
+        let sector = u64::from_le_bytes(request[16..24].try_into().unwrap());
+        let count = u32::from_le_bytes(request[24..28].try_into().unwrap());
+        if request[28..32] != [0; 4] {
+            // Even the WRITE_ZEROES unmap flag is invalid on DISCARD.
+            return S_UNSUPP;
+        }
+        // Check in sectors before converting either value to byte offsets.
+        if count == 0
+            || count > MAX_DISCARD_SECTORS
+            || sector
+                .checked_add(u64::from(count))
+                .is_none_or(|end| end > self.sectors())
+        {
+            return S_IOERR;
+        }
+        // Pass the exact extent. Only the backend may round, and only inward.
+        match self
+            .disk
+            .discard(sector * SECTOR, u64::from(count) * SECTOR)
+        {
+            Ok(()) => S_OK,
+            Err(e) => {
+                warn!("virtio-blk: discard at sector {sector} failed: {e}");
+                S_IOERR
+            }
+        }
     }
 
     fn run(
@@ -182,7 +258,7 @@ impl Block {
 /// The guest address of the last byte of `buffers`.
 fn last_byte(buffers: &[Descriptor]) -> Option<u64> {
     let last = buffers.iter().rev().find(|d| d.len > 0)?;
-    Some(last.addr + last.len as u64 - 1)
+    last.addr.checked_add(u64::from(last.len) - 1)
 }
 
 /// `buffers` without the first `front` and last `back` bytes.
@@ -213,8 +289,13 @@ impl VirtioDevice for Block {
     }
 
     fn features(&self) -> u64 {
-        let ro = if self.disk.read_only() { F_RO } else { 0 };
-        F_VERSION_1 | F_INDIRECT_DESC | F_SEG_MAX | F_FLUSH | ro
+        let mut features = F_VERSION_1 | F_INDIRECT_DESC | F_SEG_MAX | F_FLUSH;
+        if self.disk.read_only() {
+            features |= F_RO;
+        } else if self.discard_sector_alignment().is_some() {
+            features |= F_DISCARD;
+        }
+        features
     }
 
     fn queue_max_sizes(&self) -> &[u16] {
@@ -222,14 +303,20 @@ impl VirtioDevice for Block {
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
-        // capacity, size_max, seg_max.
-        let mut config = [0u8; 16];
+        // VIRTIO 1.2 section 5.2.4: keep the unoffered fields zero.
+        let mut config = [0u8; 48];
         config[0..8].copy_from_slice(&self.sectors().to_le_bytes());
         config[12..16].copy_from_slice(&(QUEUE_SIZE as u32 - 2).to_le_bytes());
+        if let Some(alignment) = self.discard_sector_alignment() {
+            config[36..40].copy_from_slice(&MAX_DISCARD_SECTORS.to_le_bytes());
+            config[40..44].copy_from_slice(&1u32.to_le_bytes());
+            config[44..48].copy_from_slice(&alignment.to_le_bytes());
+        }
         read_config_bytes(&config, offset, data);
     }
 
     fn activate(&mut self, mut activation: Activation) {
+        self.discard_enabled = activation.features & self.features() & F_DISCARD != 0;
         let queue = activation.queues.remove(0);
         self.active = Some((queue, activation.interrupt));
     }
@@ -266,6 +353,7 @@ impl VirtioDevice for Block {
     }
 
     fn reset(&mut self) {
+        self.discard_enabled = false;
         self.active = None;
     }
 }
@@ -430,5 +518,219 @@ mod tests {
             vec![d(100, 512)]
         );
         assert!(trim(&[d(0, 4)], 4, 0).is_empty());
+    }
+
+    mod discard {
+        use super::*;
+        use crate::virtio::mmio::VirtioMmio;
+        use crate_core::bus::MmioDevice;
+        use std::io;
+        use std::sync::Mutex;
+
+        const STATUS: u64 = DATA + 0x100;
+        const CAPACITY: u64 = 256 * 1024;
+
+        #[derive(Default)]
+        struct Disk {
+            calls: Mutex<Vec<(u64, u64)>>,
+            read_only: bool,
+            fail: bool,
+        }
+
+        impl BlockBackend for Disk {
+            fn len(&self) -> u64 {
+                CAPACITY * SECTOR
+            }
+            fn read_only(&self) -> bool {
+                self.read_only
+            }
+            fn read_at(&self, _: &mut [u8], _: u64) -> io::Result<()> {
+                panic!("unexpected read")
+            }
+            fn write_at(&self, _: &[u8], _: u64) -> io::Result<()> {
+                panic!("unexpected write")
+            }
+            fn flush(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn discard_alignment(&self) -> Option<u32> {
+                Some(4096)
+            }
+            fn discard(&self, offset: u64, length: u64) -> io::Result<()> {
+                self.calls.lock().unwrap().push((offset, length));
+                if self.fail {
+                    return Err(io::Error::other("discard failed"));
+                }
+                Ok(())
+            }
+        }
+
+        // Drive the public virtio-mmio registers, including the feature handshake.
+        fn setup(disk: Arc<dyn BlockBackend>, negotiate: bool) -> (Arc<VirtioMmio>, Driver) {
+            let memory = memory();
+            let dev = VirtioMmio::new(
+                Box::new(Block::new(disk, "test")),
+                memory.clone(),
+                IrqLine::new(Arc::new(LevelRecorder::default()), 0),
+            );
+            dev.write(0x070, 4, 3); // ACKNOWLEDGE | DRIVER
+            if negotiate {
+                dev.write(0x020, 4, 1 << 13);
+            }
+            dev.write(0x024, 4, 1);
+            dev.write(0x020, 4, 1); // VERSION_1
+            dev.write(0x070, 4, 11); // FEATURES_OK
+            assert_eq!(dev.read(0x070, 4), 11);
+            dev.write(0x038, 4, 16);
+            dev.write(0x080, 4, DESC);
+            dev.write(0x090, 4, AVAIL);
+            dev.write(0x0a0, 4, USED);
+            dev.write(0x044, 4, 1); // QueueReady
+            dev.write(0x070, 4, 15); // DRIVER_OK
+            (dev, Driver::new(memory, 16))
+        }
+
+        fn prepare(memory: &GuestMemory, start: u64, count: u32, flags: u32) {
+            header(memory, DATA, 11, 0);
+            memory.write_u64(DATA + 16, start).unwrap();
+            memory.write_u32(DATA + 24, count).unwrap();
+            memory.write_u32(DATA + 28, flags).unwrap();
+            memory.write(STATUS, &[0xff]).unwrap();
+        }
+
+        fn submit(dev: &VirtioMmio, driver: &mut Driver, bytes: u32) -> u8 {
+            let head = driver.offer(&[(DATA, bytes, false), (STATUS, 1, true)]);
+            dev.write(0x050, 4, 0);
+            assert_eq!(driver.take_used(), Some((head, 1)));
+            status(&driver.memory, STATUS)
+        }
+
+        #[test]
+        fn negotiates_limits_and_handles_a_split_range_at_disk_end() {
+            let disk = Arc::new(Disk::default());
+            let (dev, mut driver) = setup(disk.clone(), true);
+            assert_ne!(dev.read(0x010, 4) & (1 << 13), 0);
+            assert_eq!(dev.read(0x124, 4), 128 * 1024);
+            assert_eq!(dev.read(0x128, 4), 1);
+            assert_eq!(dev.read(0x12c, 4), 8);
+            prepare(&driver.memory, CAPACITY - 9, 9, 0);
+            let head = driver.offer(&[
+                (DATA, 16, false),
+                (DATA + 16, 5, false),
+                (DATA + 21, 11, false),
+                (STATUS, 1, true),
+            ]);
+            dev.write(0x050, 4, 0);
+            assert_eq!(driver.take_used(), Some((head, 1)));
+            assert_eq!(status(&driver.memory, STATUS), S_OK);
+            assert_eq!(dev.read(0x060, 4), 1);
+            prepare(&driver.memory, 0, MAX_DISCARD_SECTORS, 0);
+            assert_eq!(submit(&dev, &mut driver, 32), S_OK);
+            assert_eq!(
+                *disk.calls.lock().unwrap(),
+                [((CAPACITY - 9) * 512, 9 * 512), (0, 64 * 1024 * 1024)]
+            );
+        }
+
+        #[test]
+        fn requires_backend_support_write_access_and_guest_negotiation() {
+            let (dev, mut driver) = setup(Arc::new(MemoryDisk::new(vec![0; 4096])), false);
+            assert_eq!(dev.read(0x010, 4) & F_DISCARD, 0);
+            assert_eq!(dev.read(0x124, 4), 0);
+            prepare(&driver.memory, 0, 8, 0);
+            assert_eq!(submit(&dev, &mut driver, 32), S_UNSUPP);
+            for read_only in [true, false] {
+                let disk = Arc::new(Disk {
+                    read_only,
+                    ..Disk::default()
+                });
+                let (dev, mut driver) = setup(disk.clone(), false);
+                assert_eq!(dev.read(0x010, 4) & F_DISCARD != 0, !read_only);
+                assert_eq!(dev.read(0x12c, 4), if read_only { 0 } else { 8 });
+                prepare(&driver.memory, 0, 8, 0);
+                assert_eq!(submit(&dev, &mut driver, 32), S_UNSUPP);
+                assert!(disk.calls.lock().unwrap().is_empty());
+            }
+        }
+
+        #[test]
+        fn rejects_malformed_requests_before_calling_backend() {
+            let disk = Arc::new(Disk::default());
+            let (dev, mut driver) = setup(disk.clone(), true);
+            for (start, count) in [
+                (0, 0),
+                (0, MAX_DISCARD_SECTORS + 1),
+                (CAPACITY - 1, 2),
+                (u64::MAX, 1),
+                (1 << 55, 8),
+            ] {
+                prepare(&driver.memory, start, count, 0);
+                assert_eq!(submit(&dev, &mut driver, 32), S_IOERR);
+            }
+            for flags in [1, 2, u32::MAX] {
+                prepare(&driver.memory, 0, 8, flags);
+                assert_eq!(submit(&dev, &mut driver, 32), S_UNSUPP);
+            }
+            for size in [16, 31, 33, 48] {
+                prepare(&driver.memory, 0, 8, 0);
+                assert_eq!(submit(&dev, &mut driver, size), S_IOERR);
+            }
+            prepare(&driver.memory, 0, 8, 0);
+            driver.memory.write_u64(DATA + 8, 1).unwrap();
+            assert_eq!(submit(&dev, &mut driver, 32), S_IOERR);
+            prepare(&driver.memory, 0, 8, 0);
+            let head = driver.offer(&[(DATA, 32, false), (0, 1, true)]);
+            dev.write(0x050, 4, 0);
+            assert_eq!(driver.take_used(), Some((head, 0)));
+            assert!(disk.calls.lock().unwrap().is_empty());
+        }
+
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn guest_to_apfs_returns_blocks_without_changing_neighbor_data() {
+            use crate_host::disk::{FileDisk, Flush};
+            use std::fs::File;
+            use std::os::unix::fs::{FileExt, MetadataExt};
+
+            let path = std::env::temp_dir().join(format!("virtio-trim-{}", std::process::id()));
+            let file = File::create_new(&path).unwrap();
+            let mut original: Vec<u8> = (0..4 * 1024 * 1024).map(|i| (i % 251 + 1) as u8).collect();
+            file.write_all_at(&original, 0).unwrap();
+            file.sync_all().unwrap();
+            let before = file.metadata().unwrap();
+            let disk = FileDisk::open_with_discard(&path, false, Flush::Data, true).unwrap();
+            let (dev, mut driver) = setup(Arc::new(disk), true);
+            // One invalid range past the end, then the middle two MiB.
+            prepare(&driver.memory, 8191, 2, 0);
+            assert_eq!(submit(&dev, &mut driver, 32), S_IOERR);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            prepare(&driver.memory, 2048, 4096, 0);
+            assert_eq!(submit(&dev, &mut driver, 32), S_OK);
+            file.sync_all().unwrap();
+            let after = file.metadata().unwrap();
+            assert_eq!(after.len(), before.len());
+            assert!(after.blocks() < before.blocks());
+            println!(
+                "APFS image bytes: {} -> {}, capacity {}",
+                before.blocks() * 512,
+                after.blocks() * 512,
+                after.len()
+            );
+            original[1024 * 1024..3 * 1024 * 1024].fill(0);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            std::fs::remove_file(path).unwrap();
+        }
+
+        #[test]
+        fn reports_backend_failure_to_guest() {
+            let disk = Arc::new(Disk {
+                fail: true,
+                ..Disk::default()
+            });
+            let (dev, mut driver) = setup(disk.clone(), true);
+            prepare(&driver.memory, 8, 16, 0);
+            assert_eq!(submit(&dev, &mut driver, 32), S_IOERR);
+            assert_eq!(*disk.calls.lock().unwrap(), [(4096, 8192)]);
+        }
     }
 }

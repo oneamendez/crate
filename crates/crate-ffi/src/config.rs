@@ -429,8 +429,8 @@ pub unsafe extern "C" fn crate_config_add_disk(
             if flags & DISK_FULL_FLUSH != 0 && flags & DISK_NO_FLUSH != 0 {
                 return fail(Status::InvalidArgument, "FULL_FLUSH and NO_FLUSH together");
             }
-            if flags & DISK_DISCARD != 0 {
-                return fail(Status::Unsupported, "disks cannot discard yet");
+            if flags & DISK_DISCARD != 0 && flags & DISK_READ_ONLY != 0 {
+                return fail(Status::InvalidArgument, "DISCARD on a read-only disk");
             }
             match path_arg(path, "disk path") {
                 Ok(path) => {
@@ -695,6 +695,14 @@ mod tests {
             );
             assert_eq!(
                 crate_config_add_disk(c, c"d.img".as_ptr(), DISK_READ_ONLY),
+                Status::Ok
+            );
+            assert_eq!(
+                crate_config_add_disk(c, c"ro.img".as_ptr(), DISK_READ_ONLY | DISK_DISCARD),
+                Status::InvalidArgument
+            );
+            assert_eq!(
+                crate_config_add_disk(c, c"root.img".as_ptr(), DISK_DISCARD),
                 Status::Ok
             );
             let mut net = 9;

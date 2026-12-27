@@ -13,3 +13,6 @@ workspace = true
 
 [dependencies]
 crate-core.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+crate-host = { path = "../crate-host", default-features = false }

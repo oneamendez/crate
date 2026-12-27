@@ -79,8 +79,14 @@ is guest-controlled and checked: indices, lengths, chain loops, indirect
 tables.
 
 Block requests read and write guest memory in place with `pread`/`pwrite` on
-the vCPU that submitted them. Network frames go to libslirp, which runs on its
-own thread because it is not thread-safe; frames the guest has posted no
+the vCPU that submitted them. A writable raw disk opened with
+`CRATE_DISK_DISCARD` offers VIRTIO_BLK_F_DISCARD if a scratch file on the same
+volume passes the sparse file probe. Each request covers one range of up to
+64 MiB. On Apple systems, `F_PUNCHHOLE` releases only complete allocation
+units inside that range. The image keeps its length.
+
+Network frames go to libslirp, which runs on its own thread because it is
+not thread-safe; frames the guest has posted no
 buffers for wait in a small backlog. No offloads are offered yet, so TCP
 moves about 20 MB/s. Every host socket libslirp makes is set SO_NOSIGPIPE on
 Apple systems as it is registered, so writing to a forwarded connection whose
@@ -435,7 +441,7 @@ an app does, optionally on executable memory it maps itself.
 
 ## Not yet
 
-- Pause and resume, a power button and disk discard are in crate.h but return
+- Pause, resume and a power button are in crate.h but return
   CRATE_ERR_UNSUPPORTED.
 - No blob resources, so no zero-copy scanout: every frame shown is a GL
   readback and a copy to the app.
