@@ -19,6 +19,15 @@ pub trait BlockBackend: Send + Sync {
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
     /// Makes completed writes durable.
     fn flush(&self) -> io::Result<()>;
+    /// Host allocation unit in bytes. None keeps DISCARD off for this disk.
+    fn discard_alignment(&self) -> Option<u32> {
+        None
+    }
+    /// Release whole host blocks within a guest-declared free byte range.
+    /// This hint must never modify bytes outside that range or change capacity.
+    fn discard(&self, _offset: u64, _length: u64) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// A disk in memory, for tests.

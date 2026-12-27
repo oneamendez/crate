@@ -143,9 +143,10 @@ crate_status crate_config_set_cmdline(crate_config *config, const char *cmdline)
 #define CRATE_DISK_FULL_FLUSH (1u << 1)
 #define CRATE_DISK_NO_FLUSH (1u << 2)
 
-/* The guest may discard blocks it no longer uses, and the file gives that space
-   back to the host (a sparse file's hole). Not implemented yet:
-   CRATE_ERR_UNSUPPORTED. */
+/* Allow the guest to release unused blocks in a writable raw image.
+   The device offers discard only if a probe on the same volume succeeds.
+   Otherwise the disk works normally without discard. Combining this flag
+   with CRATE_DISK_READ_ONLY returns CRATE_ERR_INVALID_ARGUMENT. */
 #define CRATE_DISK_DISCARD (1u << 3)
 
 /* A virtio block device on a raw image file. Disks appear to the guest in the

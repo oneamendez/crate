@@ -14,6 +14,8 @@ not consulted while working on crate.
 - Arm PrimeCell UART (PL011) Technical Reference Manual (DDI 0183).
 - Arm PrimeCell Real Time Clock (PL031) Technical Reference Manual.
 - OASIS Virtual I/O Device (VIRTIO) specification.
+- The Apple SDK headers `sys/fcntl.h` and `sys/mount.h` for `F_PUNCHHOLE`,
+  `fpunchhole_t` and `fstatfs` on writable raw disk images.
 - PCI Express Base Specification (configuration space, ECAM).
 - Devicetree Specification (devicetree.org).
 - Linux's own documentation: `Documentation/arch/arm64/booting.rst` and the

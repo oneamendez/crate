@@ -121,8 +121,8 @@ crate's C API (`include/crate.h`) is a draft. Until 1.0, its minor version
 changes with every incompatible change (0.1 today), so an app pins the release
 it builds against. Before 1.0:
 
-- **Unfinished calls.** Pausing and resuming a machine, the power button and
-  disk discard are declared in `crate.h` but return `CRATE_ERR_UNSUPPORTED`.
+- **Unfinished calls.** Pausing and resuming a machine and the power button
+  are declared in `crate.h` but return `CRATE_ERR_UNSUPPORTED`.
   Each gets implemented or removed.
 - **Calls no app relies on yet.** The apps built on crate so far use the
   configuration, console, display and input calls, and start and kill a
@@ -213,7 +213,7 @@ an optimizing second tier for hot code might give about 1.5x on compute
 
 - **No virtio-net offloads or event index**, so TCP moves about 20 MB/s. The
   gap a user notices most (package installs, clones).
-- Pause and resume, the power button and disk discard are in `crate.h` but
+- Pause, resume and the power button are in `crate.h` but
   return CRATE_ERR_UNSUPPORTED (see milestone 7).
 - No virtio-gpu blob resources: every frame shown is a GL readback and a copy.
 - PL031 alarms never fire.
